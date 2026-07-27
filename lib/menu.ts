@@ -1,4 +1,25 @@
+import { cache } from "react";
+import { kv } from "@vercel/kv";
 import type { Locale } from "@/lib/locale";
+
+/** Key en Redis (Upstash) donde se guarda la última carta bien descargada de la API. */
+const KV_LAST_GOOD_KEY = "menu:last-good";
+
+const MENU_ITEMS_URL =
+  process.env.MENU_ITEMS_URL?.replace(/\/$/, "") ??
+  "https://menu-bruta.simpled.app/api/items";
+
+type MenuApiItem = {
+  id: number;
+  name: string;
+  description: string;
+  type: "comida" | "trago";
+  active: number;
+  price: number | null;
+  price_copa: number | null;
+  price_botella: number | null;
+  sort_order: number;
+};
 
 export type PlatosRow = {
   id: number;
@@ -30,12 +51,12 @@ export type MenuData = {
 };
 
 /**
- * Carta propia del sitio (ya no se trae de una API externa).
- * Recuperada el 2026-07-27 desde la última versión online de brutobar.com,
- * después de que el backend externo (menu-bruta.simpled.app) dejara de responder.
- * Para actualizar precios/platos, editar directamente acá.
+ * Backup de emergencia: última carta buena servida por brutobar.com,
+ * recuperada el 2026-07-27 cuando menu-bruta.simpled.app dejó de responder.
+ * Se usa SOLO si la API externa falla o devuelve vacío — no se edita a mano
+ * para el día a día, eso se hace en el admin de la API.
  */
-const MENU_DATA: MenuData = {
+const MENU_FALLBACK: MenuData = {
   ok: true,
   platos: [
     {
@@ -134,9 +155,153 @@ const MENU_DATA: MenuData = {
   ],
 };
 
-/** Carta propia del sitio: ya no depende de ningún servicio externo. */
-export async function getMenuData(): Promise<MenuData> {
-  return MENU_DATA;
+function formatPrice(val: number | null | undefined): string | null {
+  if (val == null) return null;
+  return Number.isInteger(val) ? String(val) : val.toFixed(1);
+}
+
+/**
+ * Orden de venta curado por marketing / menu engineering.
+ * Los ids listados aparecen PRIMERO y en este orden exacto.
+ * Los ids que no estén en la lista caen al final, ordenados por `sort_order` del admin.
+ * Si un id aquí ya no existe en la API (ítem borrado), simplemente se ignora.
+ * Si aparece un ítem nuevo en el admin, se añade al final hasta que lo incluyas aquí.
+ */
+const CURATED_ORDER = {
+  platos: [
+    1, // Chivito Uruguayo — firma
+    4, // Milanesa napolitana — ancla de precio alto
+    3, // Milanesa con fritas
+    5, // Calamar patagónico
+    6, // Gambas al ajillo
+    7, // Berenjena mediterránea
+    2, // Malfatti de espinaca
+    35, // Ensalada de pera caramelizada
+    37, // Croquetas x4
+    36, // Gildas x3
+    34, // Porción de fritas
+    33, // Postre — cierre
+  ],
+  tragos: [
+    15, // Negroni — firma listening bar
+    14, // Americano
+    13, // Aperol
+    39, // Espresso Martini
+    16, // Margarita
+    17, // Mezcalinha — ancla alta
+    38, // Bloody Mary
+    20, // Whisky Johnnie Negro
+    19, // Whisky Johnnie Rojo
+    12, // Combinados
+    10, // Mini Mojito
+    11, // Mini Caipi
+    21, // Coctel sin alcohol
+    9, // Caña
+    8, // Cañita
+    22, // Refresco
+    23, // Agua
+  ],
+  vinos: [
+    24, // Marqués de Vizhoja — Albariño
+    25, // Bardos — Verdejo
+    26, // Cava
+    27, // Bideona Laderas — Rioja
+    31, // Viñas del Vero — Somontano
+    28, // Aniago — Ribera
+    29, // Pepe Yllera — Ribera (sólo botella)
+    32, // L'Arnaude
+    30, // Garzón Tannat — cierre con identidad uruguaya
+  ],
+} as const;
+
+function sortByCurated<T extends { id: number }>(
+  items: T[],
+  curated: readonly number[],
+  fallbackKey: (t: T) => number,
+): T[] {
+  const rank = new Map<number, number>();
+  curated.forEach((id, idx) => rank.set(id, idx));
+  return [...items].sort((a, b) => {
+    const ra = rank.get(a.id);
+    const rb = rank.get(b.id);
+    if (ra != null && rb != null) return ra - rb;
+    if (ra != null) return -1;
+    if (rb != null) return 1;
+    return fallbackKey(a) - fallbackKey(b);
+  });
+}
+
+/** Server-only: cached + deduped across layout + Menu in one request. */
+export const getMenuData = cache(async (): Promise<MenuData> => {
+  try {
+    const res = await fetch(MENU_ITEMS_URL, {
+      next: { revalidate: 300 },
+      headers: { Accept: "application/json" },
+    });
+    if (!res.ok) throw new Error(String(res.status));
+    const items = (await res.json()) as MenuApiItem[];
+    const active = items.filter((i) => i.active);
+    const comida = sortByCurated(
+      active.filter((i) => i.type === "comida"),
+      CURATED_ORDER.platos,
+      (i) => i.sort_order,
+    );
+    const tragoRaw = active.filter((i) => i.type === "trago");
+    const tragosOnly = sortByCurated(
+      tragoRaw.filter((i) => i.price_botella == null),
+      CURATED_ORDER.tragos,
+      (i) => i.sort_order,
+    );
+    const vinos = sortByCurated(
+      tragoRaw.filter((i) => i.price_botella != null),
+      CURATED_ORDER.vinos,
+      (i) => i.sort_order,
+    );
+
+    const data: MenuData = {
+      ok: true,
+      platos: comida.map((i) => ({
+        id: i.id,
+        name: i.name,
+        desc: (i.description ?? "").trim(),
+        priceLabel: formatPrice(i.price),
+      })),
+      tragos: tragosOnly.map((i) => ({
+        id: i.id,
+        name: i.name,
+        copa: formatPrice(i.price_copa),
+      })),
+      vinos: vinos.map((i) => ({
+        id: i.id,
+        name: i.name,
+        desc: (i.description ?? "").trim(),
+        copa: formatPrice(i.price_copa),
+        botella: formatPrice(i.price_botella),
+      })),
+    };
+
+    const isEmpty =
+      data.platos.length + data.tragos.length + data.vinos.length === 0;
+    if (isEmpty) return (await getLastGoodOrFallback());
+
+    kv.set(KV_LAST_GOOD_KEY, data).catch(() => {});
+    return data;
+  } catch {
+    return getLastGoodOrFallback();
+  }
+});
+
+/** Último dato bueno guardado en Redis; si no hay nada ahí, el snapshot fijo del código. */
+async function getLastGoodOrFallback(): Promise<MenuData> {
+  try {
+    const cached = await kv.get<MenuData>(KV_LAST_GOOD_KEY);
+    if (cached && cached.platos.length + cached.tragos.length + cached.vinos.length > 0) {
+      return cached;
+    }
+  } catch {
+    // Redis no disponible: seguimos al snapshot fijo.
+  }
+  return MENU_FALLBACK;
 }
 
 type SchemaMenuItem = {
